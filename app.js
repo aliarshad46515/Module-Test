@@ -1,13 +1,11 @@
 import { generateKeyPair, encryptFile, decryptFile } from './encryption.js';
 import { writeFileSync, readFileSync } from 'fs'
-import path from 'path'
 
-const { publicKey, privateKey } = generateKeyPair()
+const senderPrivate = readFileSync('./keys/sender_private.pem', 'utf-8')
+const receiverPublic = readFileSync('./keys/receiver_public.pem', 'utf-8')
+const senderPublic = readFileSync('./keys/sender_public.pem', 'utf-8')
+const receiverPrivate = readFileSync('./keys/receiver_private.pem', 'utf-8')
 
-writeFileSync('testPublic.pem', publicKey)
-writeFileSync('testPrivate.pem', privateKey)
-console.log(path.resolve('/testPublic.pem'))
+// encryptFile('secret.txt', 'secret.enc', senderPrivate, receiverPublic)
 
-encryptFile('secret.txt', 'secret.enc', publicKey)
-
-decryptFile('secret.enc', 'decipherText.txt', privateKey)
+decryptFile('secret.enc', 'decipherText.txt', receiverPrivate, senderPublic)

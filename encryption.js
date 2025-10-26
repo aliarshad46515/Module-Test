@@ -1,8 +1,14 @@
 import crypto from "crypto";
 import fs from "fs";
 
-const ALGORITHM = "aes-256-gcm";
+const AES_ALGO = "aes-256-gcm";
 const CURVE = "secp256k1";
+
+function u32(num) {
+    const buf = Buffer.alloc(4);
+    buf.writeUInt32LE(num);
+    return buf;
+}
 
 export function generateKeyPair() {
     const { publicKey, privateKey } = crypto.generateKeyPairSync("ec", {
@@ -15,72 +21,75 @@ export function generateKeyPair() {
     };
 }
 
-export function encryptFile(inputPath, outputPath, publicKeyPem) {
+export function encryptFile(inputPath, outputPath, senderPrivateKeyPem, receiverPublicKeyPem) {
     const fileData = fs.readFileSync(inputPath);
 
-    // Generate random AES key and IV
+    // Generate AES key and IV
     const aesKey = crypto.randomBytes(32);
     const iv = crypto.randomBytes(12);
 
-    // Encrypt the file data
-    const cipher = crypto.createCipheriv(ALGORITHM, aesKey, iv);
+    // Encrypt file data
+    const cipher = crypto.createCipheriv(AES_ALGO, aesKey, iv);
     const encryptedData = Buffer.concat([cipher.update(fileData), cipher.final()]);
     const authTag = cipher.getAuthTag();
 
-    // Encrypt AES key using ECC public key
-    const publicKey = crypto.createPublicKey(publicKeyPem);
-    const sharedSecret = crypto.diffieHellman({
-        privateKey: crypto.createPrivateKey(
-            crypto.generateKeyPairSync("ec", { namedCurve: CURVE }).privateKey.export({
-                type: "pkcs8",
-                format: "pem",
-            })
-        ),
-        publicKey,
-    });
-
-    // Derive encryption key for AES key
+    // Derive shared secret via ECDH
+    const senderPriv = crypto.createPrivateKey(senderPrivateKeyPem);
+    const receiverPub = crypto.createPublicKey(receiverPublicKeyPem);
+    const sharedSecret = crypto.diffieHellman({ privateKey: senderPriv, publicKey: receiverPub });
     const derivedKey = crypto.createHash("sha256").update(sharedSecret).digest();
-    const keyCipher = crypto.createCipheriv(ALGORITHM, derivedKey, iv);
+
+    // Encrypt AES key with derived key (different IV)
+    const keyIv = crypto.randomBytes(12);
+    const keyCipher = crypto.createCipheriv(AES_ALGO, derivedKey, keyIv);
     const encryptedAesKey = Buffer.concat([keyCipher.update(aesKey), keyCipher.final()]);
+    const keyAuthTag = keyCipher.getAuthTag();
 
-    // Save to output file
-    const output = Buffer.concat([iv, authTag, encryptedAesKey, encryptedData]);
+    // Save all combined
+    // const output = Buffer.concat([iv, authTag, keyIv, keyAuthTag, encryptedAesKey, encryptedData]);
+    const output = Buffer.concat([
+        u32(iv.length), iv,
+        u32(authTag.length), authTag,
+        u32(keyIv.length), keyIv,
+        u32(keyAuthTag.length), keyAuthTag,
+        u32(encryptedAesKey.length), encryptedAesKey,
+        u32(encryptedData.length), encryptedData,
+    ]);
+
     fs.writeFileSync(outputPath, output);
-
-    console.log(`✅ File encrypted: ${outputPath}`);
 }
 
-export function decryptFile(inputPath, outputPath, privateKeyPem) {
-    const inputData = fs.readFileSync(inputPath);
+export function decryptFile(inputPath, outputPath, receiverPrivateKeyPem, senderPublicKeyPem) {
+    const input = fs.readFileSync(inputPath);
+    let offset = 0;
 
-    const iv = inputData.slice(0, 12);
-    const authTag = inputData.slice(12, 28);
-    const encryptedAesKey = inputData.slice(28, 28 + 48);
-    const encryptedData = inputData.slice(28 + 48);
+    const readBlock = () => {
+        const len = input.readUInt32LE(offset);
+        offset += 4;
+        const block = input.slice(offset, offset + len);
+        offset += len;
+        return block;
+    };
 
-    // Derive shared secret again
-    const privateKey = crypto.createPrivateKey(privateKeyPem);
-    const publicKey = crypto.createPublicKey(privateKey);
-    const sharedSecret = crypto.diffieHellman({ privateKey, publicKey });
+    const iv = readBlock();
+    const authTag = readBlock();
+    const keyIv = readBlock();
+    const keyAuthTag = readBlock();
+    const encryptedAesKey = readBlock();
+    const encryptedData = readBlock();
+
+    const receiverPriv = crypto.createPrivateKey(receiverPrivateKeyPem);
+    const senderPub = crypto.createPublicKey(senderPublicKeyPem);
+    const sharedSecret = crypto.diffieHellman({ privateKey: receiverPriv, publicKey: senderPub });
     const derivedKey = crypto.createHash("sha256").update(sharedSecret).digest();
 
-    // Decrypt AES key
-    const keyDecipher = crypto.createDecipheriv(ALGORITHM, derivedKey, iv);
-    const aesKey = Buffer.concat([
-        keyDecipher.update(encryptedAesKey),
-        console.log(keyDecipher.update(encryptedAesKey)),
-        keyDecipher.final(),
-    ]);
+    const keyDecipher = crypto.createDecipheriv(AES_ALGO, derivedKey, keyIv);
+    keyDecipher.setAuthTag(keyAuthTag);
+    const aesKey = Buffer.concat([keyDecipher.update(encryptedAesKey), keyDecipher.final()]);
 
-    // Decrypt file
-    const decipher = crypto.createDecipheriv(ALGORITHM, aesKey, iv);
+    const decipher = crypto.createDecipheriv(AES_ALGO, aesKey, iv);
     decipher.setAuthTag(authTag);
-    const decryptedData = Buffer.concat([
-        decipher.update(encryptedData),
-        decipher.final(),
-    ]);
+    const decryptedData = Buffer.concat([decipher.update(encryptedData), decipher.final()]);
 
     fs.writeFileSync(outputPath, decryptedData);
-    console.log(`✅ File decrypted: ${outputPath}`);
 }
